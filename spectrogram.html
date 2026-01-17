@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <style>
+        body { background: #050505; color: #eee; font-family: system-ui, -apple-system, sans-serif; margin: 0; overflow: hidden; display: flex; flex-direction: column; height: 100vh; }
+        .toolbar { padding: 10px; background: #1a1a1a; display: flex; gap: 12px; align-items: center; border-bottom: 1px solid #333; z-index: 100; flex-wrap: wrap; font-size: 12px; }
+        
+        /* Scrollable area for long audio */
+        #viewport { flex: 1; position: relative; overflow-x: auto; overflow-y: hidden; background: #000; display: flex; }
+        #canvasStack { position: relative; height: 100%; min-width: 100%; }
+        
+        canvas { position: absolute; top: 0; left: 0; height: 100%; image-rendering: pixelated; }
+        #origCanvas { opacity: 0.4; pointer-events: none; }
+        #paintCanvas { cursor: crosshair; }
+
+        button { cursor: pointer; padding: 6px 10px; background: #333; color: white; border: 1px solid #555; border-radius: 4px; }
+        button:hover:not(:disabled) { background: #444; }
+        button.recording { background: #900; animation: blink 1s infinite; }
+        button.active { background: #007bff; border-color: #0056b3; }
+        button:disabled { opacity: 0.2; }
+
+        @keyframes blink { 50% { opacity: 0.5; } }
+        .control-item { display: flex; flex-direction: column; gap: 2px; }
+        input[type="range"] { width: 80px; }
+        #status { font-weight: bold; color: #0af; }
+    </style>
+</head>
+<body>
+    <div class="toolbar">
+        <input type="file" id="fileInput" accept="audio/*">
+        <button id="recordBtn">Record Mic</button>
+        
+        <div style="width: 1px; height: 20px; background: #444;"></div>
+
+        <div style="display:flex; gap:2px;">
+            <button id="paintModeBtn" class="active">Paint</button>
+            <button id="eraseModeBtn">Erase</button>
+        </div>
+
+        <button id="playOrigBtn" disabled>Play Orig</button>
+        <button id="playPaintBtn" disabled>Play Paint</button>
+        <button id="playBothBtn" disabled>Combined</button>
+        <button id="clearBtn">Clear</button>
+
+        <div class="control-item"><span>Size</span><input type="range" id="brushSize" min="4" max="200" value="40"></div>
+        <div class="control-item"><span>Gain</span><input type="range" id="sensitivity" min="20" max="120" value="60"></div>
+        
+        <span id="status">Ready.</span>
+    </div>
+    
+    <div id="viewport">
+        <div id="canvasStack">
+            <canvas id="origCanvas"></canvas>
+            <canvas id="paintCanvas"></canvas>
+        </div>
+    </div>
+
+    <script>
+        // --- FFT LOGIC ---
+        function fftRecursive(x, y, xOff, yOff, N, inverse) {
+            if (N === 1) { y[yOff * 2] = x[xOff * 2]; y[yOff * 2 + 1] = x[xOff * 2 + 1]; return; }
+            const half = N / 2;
+            for (let i = 0; i < half; i++) {
+                y[(yOff + i) * 2] = x[(xOff + i * 2) * 2]; y[(yOff + i) * 2 + 1] = x[(xOff + i * 2 + 1) * 2 + 1]; // logic corrected in loop below
+                y[(yOff + i) * 2] = x[(xOff + i * 2) * 2]; y[(yOff + i) * 2 + 1] = x[(xOff + i * 2) * 2 + 1];
+                y[(yOff + i + half) * 2] = x[(xOff + i * 2 + 1) * 2]; y[(yOff + i + half) * 2 + 1] = x[(xOff + i * 2 + 1) * 2 + 1];
+            }
+            fftRecursive(y, x, yOff, xOff, half, inverse);
+            fftRecursive(y, x, yOff + half, xOff + half, half, inverse);
+            const angleStep = (inverse ? 2 : -2) * Math.PI / N;
+            for (let k = 0; k < half; k++) {
+                const a = k * angleStep; const twRe = Math.cos(a), twIm = Math.sin(a);
+                const oRe = x[(xOff+k+half)*2], oIm = x[(xOff+k+half)*2+1];
+                const tMulRe = twRe * oRe - twIm * oIm, tMulIm = twRe * oIm + twIm * oRe;
+                const eRe = x[(xOff+k)*2], eIm = x[(xOff+k)*2+1];
+                let r1Re = eRe + tMulRe, r1Im = eIm + tMulIm, r2Re = eRe - tMulRe, r2Im = eIm - tMulIm;
+                if (inverse) { r1Re /= 2; r1Im /= 2; r2Re /= 2; r2Im /= 2; }
+                y[(yOff+k)*2] = r1Re; y[(yOff+k)*2+1] = r1Im; y[(yOff+k+half)*2] = r2Re; y[(yOff+k+half)*2+1] = r2Im;
+            }
+        }
+
+        // --- AUDIO & STATE ---
+        let audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        let origMag = [], origPhase = [], paintMag = [];
+        let N = 1024, hopSize = 512, totalFrames = 0, sampleRate = 44100;
+        let isDrawing = false, currentMode = 'paint', isRecording = false;
+        let mediaRecorder, audioChunks = [];
+
+        const origCanvas = document.getElementById('origCanvas');
+        const paintCanvas = document.getElementById('paintCanvas');
+        const canvasStack = document.getElementById('canvasStack');
+        const status = document.getElementById('status');
+
+        // --- MIC RECORDING ---
+        document.getElementById('recordBtn').onclick = async function() {
+            if (!isRecording) {
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+                mediaRecorder = new MediaRecorder(stream);
+                audioChunks = [];
+                mediaRecorder.ondataavailable = e => audioChunks.push(e.data);
+                mediaRecorder.onstop = async () => {
+                    const blob = new Blob(audioChunks, { type: 'audio/m4a' });
+                    const buffer = await blob.arrayBuffer();
+                    processBuffer(await audioCtx.decodeAudioData(buffer));
+                };
+                mediaRecorder.start();
+                this.innerText = "Stop Recording";
+                this.classList.add('recording');
+                isRecording = true;
+                status.innerText = "Recording...";
+            } else {
+                mediaRecorder.stop();
+                this.innerText = "Record Mic";
+                this.classList.remove('recording');
+                isRecording = false;
+            }
+        };
+
+        // --- FILE INPUT ---
+        document.getElementById('fileInput').onchange = async (e) => {
+            const buffer = await e.target.files[0].arrayBuffer();
+            processBuffer(await audioCtx.decodeAudioData(buffer));
+        };
+
+        async function processBuffer(decoded) {
+            status.innerText = "Analyzing...";
+            sampleRate = decoded.sampleRate;
+            const inputData = decoded.getChannelData(0);
+            // Limit to 60 seconds to prevent browser crash
+            const maxLen = Math.min(inputData.length, sampleRate * 60);
+            
+            totalFrames = Math.floor((maxLen - N) / hopSize);
+            
+            // Scaled width based on duration (100px per second)
+            const duration = maxLen / sampleRate;
+            const targetWidth = Math.max(window.innerWidth, duration * 150);
+            
+            canvasStack.style.width = targetWidth + "px";
+            origCanvas.width = paintCanvas.width = totalFrames;
+            origCanvas.height = paintCanvas.height = N / 2;
+
+            origMag = Array.from({length: N/2}, () => new Float32Array(totalFrames));
+            origPhase = Array.from({length: N/2}, () => new Float32Array(totalFrames));
+            paintMag = Array.from({length: N/2}, () => new Float32Array(totalFrames));
+
+            const bufA = new Float64Array(N * 2), bufB = new Float64Array(N * 2);
+            const hann = new Float64Array(N);
+            for(let i=0; i<N; i++) hann[i] = 0.5 * (1 - Math.cos(2 * Math.PI * i / (N - 1)));
+
+            for (let f = 0; f < totalFrames; f++) {
+                for (let i = 0; i < N; i++) {
+                    bufA[i * 2] = (inputData[f * hopSize + i] || 0) * hann[i];
+                    bufA[i * 2 + 1] = 0;
+                }
+                fftRecursive(bufA, bufB, 0, 0, N, false);
+                for (let i = 0; i < N / 2; i++) {
+                    const re = bufB[i * 2], im = bufB[i * 2 + 1];
+                    origMag[i][f] = Math.sqrt(re * re + im * im);
+                    origPhase[i][f] = Math.atan2(im, re);
+                }
+            }
+            drawAll();
+            ['playOrigBtn', 'playPaintBtn', 'playBothBtn'].forEach(id => document.getElementById(id).disabled = false);
+            status.innerText = `Loaded: ${duration.toFixed(1)}s`;
+        }
+
+        // --- VISUALIZATION ---
+        function getIntensity(magnitude, range) {
+            if (magnitude <= 0.000001) return 0;
+            const db = 20 * Math.log10(magnitude);
+            const minDb = -range;
+            return Math.max(0, Math.min(255, ((db - minDb) / (0 - minDb)) * 255));
+        }
+
+        function drawAll() {
+            const sens = parseInt(document.getElementById('sensitivity').value);
+            // Draw Original
+            const oCtx = origCanvas.getContext('2d');
+            const oData = oCtx.createImageData(totalFrames, N/2);
+            for (let y = 0; y < N/2; y++) {
+                const row = (N/2)-1-y;
+                for (let x = 0; x < totalFrames; x++) {
+                    const v = getIntensity(origMag[row][x], sens);
+                    const idx = (y * totalFrames + x) * 4;
+                    oData.data[idx] = v*0.2; oData.data[idx+1] = v*0.5; oData.data[idx+2] = v; oData.data[idx+3] = 255;
+                }
+            }
+            oCtx.putImageData(oData, 0, 0);
+            drawPaint();
+        }
+
+        function drawPaint() {
+            const sens = parseInt(document.getElementById('sensitivity').value);
+            const pCtx = paintCanvas.getContext('2d');
+            pCtx.clearRect(0,0, totalFrames, N/2);
+            const pData = pCtx.createImageData(totalFrames, N/2);
+            for (let y = 0; y < N/2; y++) {
+                const row = (N/2)-1-y;
+                for (let x = 0; x < totalFrames; x++) {
+                    if (paintMag[row][x] <= 0) continue;
+                    const v = getIntensity(paintMag[row][x], sens);
+                    const idx = (y * totalFrames + x) * 4;
+                    pData.data[idx] = 255; pData.data[idx+1] = v*0.8; pData.data[idx+2] = 0; pData.data[idx+3] = v*1.5;
+                }
+            }
+            pCtx.putImageData(pData, 0, 0);
+        }
+
+        document.getElementById('sensitivity').oninput = drawAll;
+
+        // --- INTERACTION ---
+        const handlePaint = (e) => {
+            if (!isDrawing) return;
+            const rect = paintCanvas.getBoundingClientRect();
+            // Important: Handle horizontal scroll offset
+            const scrollX = document.getElementById('viewport').scrollLeft;
+            const centerX = (e.clientX - rect.left) / rect.width * totalFrames;
+            const centerY = (e.clientY - rect.top) / rect.height * (N / 2);
+            
+            const radius = parseInt(document.getElementById('brushSize').value) / 2;
+            const rSq = radius * radius;
+
+            for (let i = -radius; i <= radius; i++) {
+                for (let j = -radius; j <= radius; j++) {
+                    if (i*i + j*j <= rSq) {
+                        const tx = Math.floor(centerX + i), ty = (N / 2) - 1 - Math.floor(centerY + j);
+                        if (tx >= 0 && tx < totalFrames && ty >= 0 && ty < N / 2) {
+                            if (currentMode === 'paint') paintMag[ty][tx] += 0.05;
+                            else paintMag[ty][tx] = 0;
+                        }
+                    }
+                }
+            }
+            drawPaint();
+        };
+
+        paintCanvas.addEventListener('mousedown', () => isDrawing = true);
+        window.addEventListener('mouseup', () => isDrawing = false);
+        paintCanvas.addEventListener('mousemove', handlePaint);
+        document.getElementById('paintModeBtn').onclick = function() { currentMode='paint'; this.classList.add('active'); document.getElementById('eraseModeBtn').classList.remove('active'); };
+        document.getElementById('eraseModeBtn').onclick = function() { currentMode='erase'; this.classList.add('active'); document.getElementById('paintModeBtn').classList.remove('active'); };
+        document.getElementById('clearBtn').onclick = () => { paintMag.forEach(r => r.fill(0)); drawPaint(); };
+
+        // --- SYNTHESIS ---
+        async function play(mode) {
+            status.innerText = "Synthesizing...";
+            const outSamples = totalFrames * hopSize + N;
+            const outBuffer = audioCtx.createBuffer(1, outSamples, sampleRate);
+            const outData = outBuffer.getChannelData(0);
+
+            const bufA = new Float64Array(N * 2), bufB = new Float64Array(N * 2);
+            const hann = new Float64Array(N);
+            for(let i=0; i<N; i++) hann[i] = 0.5 * (1 - Math.cos(2 * Math.PI * i / (N - 1)));
+
+            for (let f = 0; f < totalFrames; f++) {
+                for (let i = 0; i < N / 2; i++) {
+                    let m = 0;
+                    if (mode === 'orig') m = origMag[i][f];
+                    else if (mode === 'paint') m = paintMag[i][f];
+                    else m = origMag[i][f] + paintMag[i][f];
+
+                    const p = (mode === 'paint' && origMag[i][f] < 0.001) ? 0 : origPhase[i][f];
+                    bufB[i * 2] = m * Math.cos(p); bufB[i * 2 + 1] = m * Math.sin(p);
+                    const mir = (N - i) % N;
+                    if (mir !== i) { bufB[mir*2] = bufB[i*2]; bufB[mir*2+1] = -bufB[i*2+1]; }
+                }
+                fftRecursive(bufB, bufA, 0, 0, N, true);
+                for (let i = 0; i < N; i++) outData[f * hopSize + i] += bufA[i * 2] * hann[i];
+            }
+            const source = audioCtx.createBufferSource();
+            source.buffer = outBuffer;
+            source.connect(audioCtx.destination);
+            source.start();
+            status.innerText = "Playing " + mode;
+        }
+
+        document.getElementById('playOrigBtn').onclick = () => play('orig');
+        document.getElementById('playPaintBtn').onclick = () => play('paint');
+        document.getElementById('playBothBtn').onclick = () => play('combined');
+    </script>
+</body>
+</html>
