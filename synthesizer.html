@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Gen 7: Stable Hybrid Engine</title>
+    <style>
+        :root { --bg: #101010; --panel: #1a1a1a; --acc: #ffcc00; --txt: #e0e0e0; }
+        body { background: var(--bg); color: var(--txt); font-family: 'Courier New', monospace; margin: 0; display: flex; height: 100vh; overflow: hidden; }
+        
+        /* Sidebar */
+        #sidebar { width: 250px; background: #000; padding: 10px; border-right: 1px solid #333; display: flex; flex-direction: column; gap: 5px; overflow-y: auto; }
+        h1 { color: var(--acc); font-size: 16px; text-align: center; border-bottom: 2px solid var(--acc); padding-bottom: 10px; margin-bottom: 10px; }
+        h2 { color: #666; font-size: 11px; text-transform: uppercase; margin: 15px 0 5px 0; border-bottom: 1px solid #333; }
+        
+        button.gen { 
+            padding: 10px; background: var(--panel); color: #aaa; border: 1px solid #333; 
+            cursor: pointer; text-align: left; font-family: inherit; font-size: 11px; font-weight: bold; 
+            display: flex; justify-content: space-between; transition: 0.1s;
+        }
+        button.gen:hover { background: #333; color: #fff; border-left: 4px solid var(--acc); }
+        button.gen:active { background: var(--acc); color: #000; }
+
+        /* Main */
+        #main { flex: 1; padding: 20px; overflow-y: auto; display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 15px; align-content: start; }
+        
+        .panel { background: var(--panel); padding: 12px; border: 1px solid #333; border-top: 2px solid #444; }
+        .panel h3 { margin: 0 0 10px 0; font-size: 11px; color: var(--acc); text-transform: uppercase; }
+
+        .row { display: flex; align-items: center; font-size: 10px; margin-bottom: 6px; }
+        .row label { width: 90px; color: #888; }
+        input[type=range] { flex: 1; margin: 0 10px; background: #222; height: 4px; appearance: none; }
+        input[type=range]::-webkit-slider-thumb { appearance: none; width: 12px; height: 12px; background: var(--acc); border-radius: 0; cursor: pointer; }
+        .val { width: 35px; text-align: right; color: #fff; }
+
+        /* Footer */
+        #footer { height: 120px; background: #050505; border-top: 1px solid #333; display: flex; }
+        #controls { width: 250px; padding: 15px; display: flex; flex-direction: column; gap: 10px; border-right: 1px solid #333; }
+        button.big-play { flex: 1; background: var(--acc); color: #000; border: none; font-weight: bold; font-size: 16px; cursor: pointer; }
+        button.big-play:hover { background: #ffdb4d; }
+        textarea { flex: 1; background: #111; color: #0f0; border: none; padding: 10px; font-family: inherit; font-size: 10px; resize: none; }
+    </style>
+</head>
+<body>
+
+<div id="sidebar">
+    <h1>SFXR + SYNTH</h1>
+    
+    <h2>Game FX (SFXR Logic)</h2>
+    <button class="gen" onclick="p_pickup()">Pickup / Coin <span>🪙</span></button>
+    <button class="gen" onclick="p_laser()">Laser / Shoot <span>🔫</span></button>
+    <button class="gen" onclick="p_explosion()">Explosion <span>💣</span></button>
+    <button class="gen" onclick="p_powerup()">Power Up <span>🔋</span></button>
+    <button class="gen" onclick="p_hit()">Hit / Hurt <span>🤕</span></button>
+    <button class="gen" onclick="p_jump()">Jump <span>⬆️</span></button>
+    <button class="gen" onclick="p_blip()">Blip / Select <span>🔘</span></button>
+
+    <h2>Musical Instruments</h2>
+    <button class="gen" onclick="p_guitar()">Guitar (Pluck) <span>🎸</span></button>
+    <button class="gen" onclick="p_piano()">E. Piano (FM) <span>🎹</span></button>
+    <button class="gen" onclick="p_harp()">Harp / Koto <span>🎋</span></button>
+    <button class="gen" onclick="p_bass()">Retro Bass <span>🎸</span></button>
+    
+    <div style="margin-top: 20px;"></div>
+    <button class="gen" onclick="mutate()" style="border-color: #d80; color: #d80;">Mutate Current <span>🧬</span></button>
+</div>
+
+<div id="main"></div>
+
+<div id="footer">
+    <div id="controls">
+        <button class="big-play" onclick="play_current()">PLAY SOUND</button>
+        <div style="font-size:10px; color:#666; text-align:center;">Code updates automatically</div>
+    </div>
+    <textarea id="code_out"></textarea>
+</div>
+
+<script>
+// =================================================================
+// 1. CONSTANTS & STATE
+// =================================================================
+// 0:wave_type, 1:attack, 2:sustain, 3:punch, 4:decay
+// 5:base_freq, 6:freq_limit, 7:freq_ramp, 8:freq_dramp
+// 9:vib_str, 10:vib_spd, 11:arp_mod, 12:arp_spd
+// 13:duty, 14:duty_ramp, 15:rep_spd, 16:pha_off, 17:pha_ramp
+// 18:lpf_freq, 19:lpf_ramp, 20:lpf_res, 21:hpf_freq, 22:hpf_ramp
+// 23:ALG_MODE (0=SFXR, 1=Karplus, 2=FM), 24:FM_IDX
+var P = new Float32Array(25);
+
+// Map readable names to indices
+const I = {
+    wave:0, att:1, sus:2, punch:3, dec:4,
+    freq:5, clim:6, framp:7, dramp:8,
+    vib_str:9, vib_spd:10, arp_mod:11, arp_spd:12,
+    duty:13, duty_ramp:14, rep_spd:15, pha_off:16, pha_ramp:17,
+    lpf:18, lpf_ramp:19, lpf_res:20, hpf:21, hpf_ramp:22,
+    alg:23, fm_idx:24
+};
+
+function rnd(n) { return Math.floor(Math.random() * (n + 1)); }
+function frnd(a, b) { return Math.random() * (b - a) + a; }
+
+// =================================================================
+// 2. THE DSP KERNEL (Fixed Logic)
+// =================================================================
+function generate_wav(params) {
+    // Extract Mode
+    var p_alg = Math.floor(params[23]);
+    
+    // --- PARAMS SETUP ---
+    var p_base_freq = params[5]; if(p_base_freq < 0.001) p_base_freq = 0.001;
+    var p_env_att = params[1]<0?0:params[1];
+    var p_env_sus = params[2]<0?0:params[2];
+    var p_env_dec = params[4]<0?0:params[4];
+    var p_env_punch = params[3];
+    
+    // Envelopes (Scale: 1.0 = 100k samples approx 2.2sec)
+    var len_att = Math.floor(p_env_att * 100000);
+    var len_sus = Math.floor(p_env_sus * 100000);
+    var len_dec = Math.floor(p_env_dec * 100000);
+    var length = len_att + len_sus + len_dec;
+    
+    // Safety limits
+    if(length < 100 || isNaN(length)) length = 100; 
+    if(length > 500000) length = 500000; 
+
+    var buffer = new Float32Array(length);
+
+    // SFXR Physics State
+    var fperiod = 100.0 / (p_base_freq * p_base_freq + 0.001);
+    var period = Math.floor(fperiod);
+    var fmaxperiod = 100.0 / (params[6] * params[6] + 0.001);
+    var fslide = 1.0 - Math.pow(params[7], 3.0) * 0.01;
+    var fdslide = -Math.pow(params[8], 3.0) * 0.000001;
+    var square_duty = 0.5 - params[13] * 0.5;
+    var square_slide = -params[14] * 0.00005;
+    
+    // Arp
+    var arp_mod = (params[11] >= 0) ? 1.0 - Math.pow(params[11], 2.0) * 0.9 : 1.0 + Math.pow(params[11], 2.0) * 10.0;
+    var arp_limit = (params[12] == 1.0) ? 0 : Math.floor(Math.pow(1.0 - params[12], 2.0) * 20000 + 32);
+    var arp_time = 0;
+
+    // Filter
+    var fltw = Math.pow(params[18], 3.0) * 0.1;
+    var fltw_d = 1.0 + params[19] * 0.0001;
+    var fltdmp = 5.0 / (1.0 + Math.pow(params[20], 2.0) * 20.0) * (0.01 + fltw);
+    if(fltdmp > 0.8) fltdmp = 0.8;
+    var flthp = Math.pow(params[21], 2.0) * 0.1;
+    var flthp_d = 1.0 + params[22] * 0.0003;
+    var fltp = 0.0, fltdp = 0.0, fltphp = 0.0;
+
+    // Phaser
+    var pha_buffer = new Float32Array(1024);
+    var pha_pos = 0;
+    var fpha_off = Math.pow(params[16], 2.0) * 1020.0;
+    if(params[16] < 0) fpha_off = -fpha_off;
+    var fpha_ramp = Math.pow(params[17], 2.0) * 1.0;
+    if(params[17] < 0) fpha_ramp = -fpha_ramp;
+
+    // Noise
+    var noise_buffer = new Float32Array(32);
+    for(var i=0; i<32; i++) noise_buffer[i] = Math.random() * 2.0 - 1.0;
+    
+    var vib_phase = 0.0;
+    var vib_speed = Math.pow(params[10], 2.0) * 0.01;
+    var vib_amp = params[9] * 0.5;
+
+    var phase = 0;
+    var env_stage = 0;
+    var env_time = 0;
+
+    // --- MAIN LOOP ---
+    for(var i = 0; i < length; i++) {
+        
+        // 1. ENVELOPE
+        env_time++;
+        if(env_time > [len_att, len_sus, len_dec][env_stage]) {
+            env_time = 0; env_stage++;
+            if(env_stage > 2) break; // End of sound
+        }
+        var vol = 0;
+        if(env_stage === 0) vol = env_time / len_att;
+        else if(env_stage === 1) vol = 1.0 + Math.pow(1.0 - env_time/len_sus, 1.0) * 2.0 * p_env_punch;
+        else vol = 1.0 - env_time / len_dec;
+
+        // 2. FREQUENCY PHYSICS (SFXR)
+        if(arp_limit !== 0) {
+            arp_time++;
+            if(arp_time >= arp_limit) { arp_limit=0; fperiod *= arp_mod; }
+        }
+        fslide += fdslide;
+        fperiod *= fslide;
+        if(fperiod > fmaxperiod) { fperiod = fmaxperiod; if(params[6] > 0) break; }
+
+        var rfperiod = fperiod;
+        if(vib_amp > 0) {
+            vib_phase += vib_speed;
+            rfperiod = fperiod * (1.0 + Math.sin(vib_phase) * vib_amp);
+        }
+        period = Math.floor(rfperiod);
+        if(period < 8) period = 8; // Fixed: SFXR needs min period 8, not 2
+
+        square_duty += square_slide;
+        if(square_duty < 0) square_duty = 0; if(square_duty > 0.5) square_duty = 0.5;
+
+        // 3. GENERATION (Oversampling for SFXR, Direct for Synth)
+        var sample = 0.0;
+
+        if (p_alg === 0) { // SFXR MODE (Standard 8x Oversampling)
+            var super_sample = 0;
+            for(var si=0; si<8; si++) {
+                phase++;
+                if(phase >= period) {
+                    phase %= period;
+                    if(params[0] == 3) for(var n=0; n<32; n++) noise_buffer[n] = Math.random()*2-1;
+                }
+                
+                var fp = phase / period;
+                var sub_s = 0;
+                var wt = Math.floor(params[0]);
+
+                if(wt == 0) sub_s = (fp < square_duty) ? 0.5 : -0.5;
+                else if(wt == 1) sub_s = 1.0 - fp * 2.0;
+                else if(wt == 2) sub_s = Math.sin(fp * 6.283);
+                else sub_s = noise_buffer[Math.floor(phase * 32 / period) % 32];
+
+                // Filter (Per sample in oversample loop)
+                fltw *= fltw_d; if(fltw < 0) fltw=0; if(fltw > 0.1) fltw=0.1;
+                if(params[18] != 1.0) { fltdp += (sub_s - fltp) * fltw; fltdp -= fltdp * fltdmp; }
+                else { fltp = sub_s; fltdp = 0; }
+                fltp += fltdp;
+                
+                flthp += flthp_d; if(flthp < 0.00001) flthp=0.00001; if(flthp > 0.1) flthp=0.1;
+                fltphp += fltp - fltphp; fltphp -= fltphp * flthp;
+                
+                sub_s = fltphp;
+
+                // Phaser
+                pha_buffer[pha_pos & 1023] = sub_s;
+                sub_s += pha_buffer[(pha_pos - Math.abs(Math.floor(fpha_off)) + 1024) & 1023];
+                pha_pos = (pha_pos + 1) & 1023;
+                
+                super_sample += sub_s;
+            }
+            sample = super_sample / 8.0;
+            fpha_off += fpha_ramp; // Update phaser once per real sample
+        } 
+        else if (p_alg === 1) { // KARPLUS-STRONG (Guitar)
+            // Purely synthesis based, ignores SFXR physics like slide/duty
+            if (i < period) {
+                sample = (Math.random() * 2.0 - 1.0);
+            } else {
+                var prev = buffer[i - period];
+                var prev2 = buffer[i - period - 1] || 0;
+                sample = (prev + prev2) * 0.5 * 0.99;
+            }
+            vol = 1.0; // KS decays naturally
+            if(env_stage === 0) vol = env_time / len_att;
+        } 
+        else if (p_alg === 2) { // FM SYNTH
+            phase++;
+            var mod = Math.sin(phase * 0.05 * params[24]); // Simple FM
+            sample = Math.sin((phase * 6.283 / period) + mod);
+        }
+
+        buffer[i] = sample * vol;
+    }
+    return buffer;
+}
+
+
+// =================================================================
+// 3. PRESETS (RESTORED)
+// =================================================================
+function reset() { P.fill(0); P[I.lpf]=1.0; P[I.sus]=0.3; P[I.dec]=0.4; P[I.freq]=0.3; P[I.alg]=0; }
+
+// SFXR CLASSICS (Guaranteed to work now)
+function p_pickup() { reset(); P[I.freq]=frnd(0.4,0.9); P[I.att]=0; P[I.sus]=frnd(0.0,0.1); P[I.dec]=frnd(0.1,0.5); P[I.punch]=frnd(0.3,0.6); if(rnd(1)){P[I.arp_spd]=frnd(0.5,0.7);P[I.arp_mod]=frnd(0.2,0.6);} ui(); play_current(); }
+function p_laser() { reset(); P[I.wave]=rnd(2); if(P[I.wave]===2 && rnd(1)) P[I.wave]=rnd(1); P[I.freq]=frnd(0.5,1.0); P[I.clim]=frnd(0,0.1); P[I.framp]=frnd(-0.35,-0.15); P[I.att]=0; P[I.sus]=frnd(0.1,0.3); P[I.dec]=frnd(0,0.4); if(rnd(1)){P[I.duty]=frnd(0,0.5);P[I.duty_ramp]=frnd(0,0.2);}else{P[I.duty]=frnd(0.4,0.9);P[I.duty_ramp]=frnd(-0.7,0);} if(rnd(2)===0){P[I.pha_off]=frnd(0,0.2);P[I.pha_ramp]=frnd(-0.2,0);} ui(); play_current(); }
+function p_explosion() { reset(); P[I.wave]=3; if(rnd(1)){P[I.freq]=frnd(0.1,0.5);P[I.framp]=frnd(-0.1,0.3);}else{P[I.freq]=frnd(0.2,0.7);P[I.framp]=frnd(-0.2,-0.4);} P[I.freq]*=P[I.freq]; if(rnd(4)===0)P[I.framp]=0; P[I.att]=0; P[I.sus]=frnd(0.1,0.3); P[I.dec]=frnd(0,0.5); P[I.punch]=frnd(0.2,0.8); if(rnd(1)){P[I.pha_off]=frnd(-0.3,0.6);P[I.pha_ramp]=frnd(-0.3,0);} if(rnd(1)){P[I.vib_str]=frnd(0,0.7);P[I.vib_spd]=frnd(0,0.6);} ui(); play_current(); }
+function p_powerup() { reset(); if(rnd(1))P[I.wave]=1;else P[I.duty]=frnd(0,0.6); if(rnd(1)){P[I.freq]=frnd(0.2,0.5);P[I.framp]=frnd(0.1,0.5);}else{P[I.freq]=frnd(0.2,0.5);P[I.framp]=frnd(0.05,0.25);if(rnd(1)){P[I.vib_str]=frnd(0,0.7);P[I.vib_spd]=frnd(0,0.6);}} P[I.att]=0; P[I.sus]=frnd(0,0.4); P[I.dec]=frnd(0.1,0.5); ui(); play_current(); }
+function p_hit() { reset(); P[I.wave]=rnd(2); if(P[I.wave]===2) P[I.wave]=3; if(P[I.wave]===0) P[I.duty]=frnd(0,0.6); P[I.freq]=frnd(0.2,0.8); P[I.framp]=-frnd(0.3,0.7); P[I.att]=0; P[I.sus]=frnd(0,0.1); P[I.dec]=frnd(0.1,0.3); if(rnd(1))P[I.hpf]=frnd(0,0.3); ui(); play_current(); }
+function p_jump() { reset(); P[I.wave]=0; P[I.duty]=frnd(0.3,0.6); P[I.freq]=frnd(0.3,0.6); P[I.framp]=frnd(0.1,0.3); P[I.att]=0; P[I.sus]=frnd(0.1,0.4); P[I.dec]=frnd(0.1,0.3); if(rnd(1))P[I.hpf]=frnd(0,0.3); if(rnd(1))P[I.lpf]=frnd(0.4,1.0); ui(); play_current(); }
+function p_blip() { reset(); P[I.wave]=rnd(1); if(P[I.wave]===0) P[I.duty]=frnd(0,0.6); P[I.freq]=frnd(0.2,0.6); P[I.att]=0; P[I.sus]=frnd(0.1,0.2); P[I.dec]=frnd(0,0.2); P[I.hpf]=0.1; ui(); play_current(); }
+
+// INSTRUMENTS
+function p_guitar() { reset(); P[I.alg]=1; P[I.freq]=0.4; P[I.att]=0.0; P[I.sus]=1.0; P[I.dec]=0.0; ui(); play_current(); }
+function p_piano() { reset(); P[I.alg]=2; P[I.freq]=0.5; P[I.fm_idx]=5.0; P[I.sus]=0.5; P[I.dec]=0.5; ui(); play_current(); }
+function p_harp() { reset(); P[I.alg]=1; P[I.freq]=0.8; P[I.att]=0; P[I.sus]=2.0; ui(); play_current(); }
+function p_bass() { reset(); P[I.alg]=0; P[I.wave]=0; P[I.freq]=0.15; P[I.duty]=0.0; P[I.sus]=0.2; P[I.dec]=0.2; P[I.lpf]=0.4; ui(); play_current(); }
+
+function mutate() { 
+    if(rnd(1)) P[I.freq]+=frnd(-0.05,0.05); 
+    if(rnd(1)) P[I.framp]+=frnd(-0.05,0.05); 
+    ui(); play_current(); 
+}
+
+// =================================================================
+// 4. UI & DRIVER
+// =================================================================
+const GROUPS = [
+    {n:"Core", i:[{l:"Algorithm (0-2)",id:23}, {l:"Wave (0-3)",id:0}]},
+    {n:"Envelope", i:[{l:"Attack",id:1}, {l:"Sustain",id:2}, {l:"Punch",id:3}, {l:"Decay",id:4}]},
+    {n:"Frequency", i:[{l:"Start Freq",id:5}, {l:"Min Limit",id:6}, {l:"Slide",id:7}, {l:"Delta Slide",id:8}, {l:"Vib Depth",id:9}, {l:"Vib Spd",id:10}]},
+    {n:"Tone", i:[{l:"Change Amt",id:11}, {l:"Change Spd",id:12}, {l:"Duty",id:13}, {l:"Duty Sweep",id:14}, {l:"FM Mod",id:24}]},
+    {n:"Filters", i:[{l:"Phaser Off",id:16}, {l:"Phaser Swp",id:17}, {l:"LP Cut",id:18}, {l:"LP Sweep",id:19}, {l:"LP Res",id:20}, {l:"HP Cut",id:21}, {l:"HP Sweep",id:22}]}
+];
+
+function init_ui() {
+    let h = "";
+    GROUPS.forEach(g => {
+        h += `<div class="panel"><h3>${g.n}</h3>`;
+        g.i.forEach(it => {
+            h += `<div class="row"><label>${it.l}</label>
+            <input type="range" min="-1" max="1" step="0.01" value="0" id="p_${it.id}" oninput="sl(${it.id}, this.value)">
+            <div class="val" id="v_${it.id}">0</div></div>`;
+        });
+        h += `</div>`;
+    });
+    document.getElementById('main').innerHTML = h;
+    ui();
+}
+
+function sl(id, val) { P[id] = parseFloat(val); document.getElementById('v_'+id).innerText = P[id].toFixed(2); }
+function ui() { 
+    for(var i=0; i<25; i++) { 
+        var el = document.getElementById('p_'+i); 
+        if(el) { el.value = P[i]; document.getElementById('v_'+i).innerText = P[i].toFixed(2); }
+    }
+    // Generate C Struct for user
+    var code = "SoundParams p = {\n";
+    for(var i=0;i<25;i++) code += `  ${P[i].toFixed(4)}f,`;
+    code += "\n};";
+    document.getElementById('code_out').value = code;
+}
+
+var ctx;
+function play_current() {
+    if(!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
+    var buf = generate_wav(P);
+    var ab = ctx.createBuffer(1, buf.length, 44100);
+    ab.copyToChannel(buf, 0);
+    var s = ctx.createBufferSource();
+    s.buffer = ab;
+    s.connect(ctx.destination);
+    s.start();
+}
+
+init_ui();
+p_pickup(); 
+</script>
+</body>
+</html>
